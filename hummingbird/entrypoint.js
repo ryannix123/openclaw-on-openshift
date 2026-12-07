@@ -19,6 +19,7 @@
 //   OPENCLAW_WORKSPACE_DIR    — workspace PVC mount (/opt/openclaw/workspace)
 //   OPENCLAW_PUBLIC_URL       — Route HTTPS URL added to allowedOrigins
 //   OPENCLAW_DEFAULT_MODEL    — e.g. "anthropic/claude-sonnet-4-6"
+//   OPENCLAW_HTTP_CHAT_COMPLETIONS — 1 enables POST /v1/chat/completions (default off)
 //   OPENCLAW_OPENAI_BASE_URL  — optional: OpenAI-compatible endpoint URL
 //   OPENCLAW_OPENAI_MODEL     — optional: model ID for the custom endpoint
 //   OPENCLAW_OPENAI_API_KEY   — optional: API key (defaults to "ignored")
@@ -180,6 +181,17 @@ if (authMode === "trusted-proxy") {
   delete cfg.gateway.auth.identityScopes;
   delete cfg.gateway.auth.password;
 }
+
+// OpenAI-compatible HTTP API (POST /v1/chat/completions), for an app-side
+// backend such as a reverse proxy. Off unless OPENCLAW_HTTP_CHAT_COMPLETIONS=1
+// (and written false otherwise, so turning it off sticks on a reused PVC).
+// Its bearer is the gateway token, which OpenClaw treats as full operator
+// access: only expose it through a proxy that holds the token server-side.
+cfg.gateway.http           = cfg.gateway.http           || {};
+cfg.gateway.http.endpoints = cfg.gateway.http.endpoints || {};
+cfg.gateway.http.endpoints.chatCompletions = {
+  enabled: process.env.OPENCLAW_HTTP_CHAT_COMPLETIONS === "1",
+};
 
 // Default model from ai_provider mapping
 const defaultModel = process.env.OPENCLAW_DEFAULT_MODEL || "";

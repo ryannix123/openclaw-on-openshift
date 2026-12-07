@@ -17,6 +17,7 @@
 # Optional:
 #   OPENCLAW_DISABLE_BONJOUR — set to 1 to disable mDNS (default: 1 in containers)
 #   OPENCLAW_LOG_LEVEL       — debug | info | warn | error (default: info)
+#   OPENCLAW_HTTP_CHAT_COMPLETIONS — 1 enables POST /v1/chat/completions (default off)
 # =============================================================================
 
 set -euo pipefail
@@ -189,6 +190,17 @@ if (authMode === "trusted-proxy") {
   delete cfg.gateway.auth.identityScopes;
   delete cfg.gateway.auth.password;
 }
+
+// OpenAI-compatible HTTP API (POST /v1/chat/completions), for an app-side
+// backend such as a reverse proxy. Off unless OPENCLAW_HTTP_CHAT_COMPLETIONS=1
+// (and written false otherwise, so turning it off sticks on a reused PVC).
+// Its bearer is the gateway token, which OpenClaw treats as full operator
+// access: only expose it through a proxy that holds the token server-side.
+cfg.gateway.http           = cfg.gateway.http           || {};
+cfg.gateway.http.endpoints = cfg.gateway.http.endpoints || {};
+cfg.gateway.http.endpoints.chatCompletions = {
+  enabled: process.env.OPENCLAW_HTTP_CHAT_COMPLETIONS === "1",
+};
 
 // Set the default model from the OPENCLAW_DEFAULT_MODEL env var.
 // This ensures the agent uses the provider configured via Ansible
