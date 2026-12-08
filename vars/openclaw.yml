@@ -304,6 +304,16 @@ openclaw_custom_skills: []
 openclaw_mcp_servers: {}
 
 # ---------------------------------------------------------------------------
+# OpenAI-compatible HTTP API
+# ---------------------------------------------------------------------------
+# true exposes OpenClaw's POST /v1/chat/completions on the gateway Service
+# (port 18789), so another app in the namespace can ask the agent questions
+# over plain HTTP — e.g. World Monitor's "Ask" overlay, whose nginx calls it
+# with the gateway token. That token is a full operator credential: only turn
+# this on for a backend that keeps it server-side, never a browser.
+openclaw_http_chat_completions: false
+
+# ---------------------------------------------------------------------------
 # Automations — scheduled agent jobs (reports, alerts)
 # ---------------------------------------------------------------------------
 # OpenClaw's scheduler (`openclaw automations`) runs an isolated agent turn on
