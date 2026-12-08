@@ -118,7 +118,7 @@ fi
 ALLOWED_ORIGINS="${ALLOWED_ORIGINS}]"
 export ALLOWED_ORIGINS
 
-node << JSEOF
+node << 'JSEOF'   # quoted: the script holds literal ${...} (MCP header placeholders) bash must not expand
 const fs = require("fs");
 // OpenClaw reads config from $HOME/.openclaw/openclaw.json by default.
 // OPENCLAW_CONFIG_DIR is our env var for the PVC mount point — same location.
