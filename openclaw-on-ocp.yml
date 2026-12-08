@@ -760,6 +760,11 @@
             # Secret as OPENCLAW_MCP_KEY_<NAME>) — see entrypoint.sh
             - name: OPENCLAW_MCP_SERVERS
               value: "{{ _mcp_spec | default({}) | to_json }}"
+            # OpenAI-compatible POST /v1/chat/completions on the gateway port,
+            # for an app-side backend that holds the gateway token (e.g. World
+            # Monitor's Ask overlay). Off unless openclaw_http_chat_completions.
+            - name: OPENCLAW_HTTP_CHAT_COMPLETIONS
+              value: "{{ '1' if openclaw_http_chat_completions | default(false) | bool else '' }}"
             # Authentication mode — see "Log in with OpenShift" in README
             - name: OPENCLAW_AUTH_MODE
               value: "{{ 'trusted-proxy' if _sso else 'token' }}"
