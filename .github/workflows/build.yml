@@ -19,7 +19,14 @@
 #   QUAY_USERNAME   — your Quay.io username (ryan_nix)
 #   QUAY_PASSWORD   — Quay.io robot account token (see README: Quay setup)
 #
-# Tag strategy:
+# Architectures:
+#   Every variant is built natively for linux/amd64 (ubuntu-latest) and
+#   linux/arm64 (ubuntu-24.04-arm), so the same tags run on OpenShift and on an
+#   Apple-silicon Mac under Podman. The build jobs push per-arch tags; the
+#   manifest job then publishes the multi-arch tags below, and only once both
+#   architectures of a variant have built.
+#
+# Tag strategy (multi-arch manifest lists):
 #   :latest               — main branch and scheduled builds
 #   :YYYY.MM.DD           — every successful push/schedule build
 #   :git-<short-sha>      — every build
@@ -27,11 +34,15 @@
 #                           same repo SHA maps to many digests over time. Use
 #                           the digest for a truly pinned reference.
 #   :openclaw-<version>   — tagged with upstream OpenClaw release when known
+# Per-arch building blocks: :git-<sha>-<arch> (labeled, expires) and
+#   :latest-<arch> (floating, unlabeled).
 #
 # Tag retention:
-#   :YYYY.MM.DD and :git-<sha> expire on Quay after QUAY_TAG_TTL (30 days).
-#   :latest and :openclaw-<version> never expire. See the "Mark per-build tags
-#   to expire" step for how the two sets end up on different manifests.
+#   Quay reads `quay.expires-after` only as a LABEL on images and gives a
+#   manifest list the expiry of the images inside it. So :YYYY.MM.DD and
+#   :git-<sha> are assembled from the labeled :git-<sha>-<arch> images and
+#   expire after QUAY_TAG_TTL; :latest and :openclaw-<version> are assembled
+#   from the unlabeled :latest-<arch> images and never expire.
 # =============================================================================
 
 name: Build & Push
@@ -52,6 +63,7 @@ on:
       - entrypoint.sh
       - hummingbird/entrypoint.js
       - hummingbird/Containerfile
+      - .github/workflows/build.yml
   schedule:
     - cron: "0 2 * * *"   # 02:00 UTC nightly
   workflow_dispatch:
@@ -81,6 +93,7 @@ env:
   # forever. Expired tags sit in Quay's time machine (14 days) before garbage
   # collection, so a mistake is recoverable.
   QUAY_TAG_TTL: 30d
+  ARCHES: "amd64 arm64"
 
 # ---------------------------------------------------------------------------
 # Prevent redundant runs: if a new push arrives while a run is in progress
@@ -163,8 +176,8 @@ jobs:
   #               hummingbird → :hummingbird-latest / :hummingbird-2026.05.07 etc.
   # =========================================================================
   build:
-    name: "${{ matrix.variant.name }} — Build${{ github.event_name != 'pull_request' && ' & Push' || ' (PR check)' }}"
-    runs-on: ubuntu-latest
+    name: "${{ matrix.variant.name }}/${{ matrix.platform.arch }} — Build${{ github.event_name != 'pull_request' && ' & Push' || ' (PR check)' }}"
+    runs-on: ${{ matrix.platform.runner }}
     needs: upstream
     strategy:
       fail-fast: false   # build both variants even if one fails
@@ -178,6 +191,11 @@ jobs:
             containerfile: ./hummingbird/Containerfile
             tag_prefix: "hummingbird-"
             label_base: "Project Hummingbird (distroless)"
+        platform:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
 
     steps:
       - name: Checkout
@@ -232,24 +250,19 @@ jobs:
             PUSH_LATEST=true
           fi
 
-          PUSH_OC_VERSION=false
-          if [[ "${OC_VERSION}" != "unknown" && -n "${OC_VERSION}" ]]; then
-            PUSH_OC_VERSION=true
-          fi
 
           # Write newline-separated tags to GITHUB_OUTPUT via EOF heredoc.
           # Each tag is its own echo call — no multiline bash variable needed.
+          # Per-arch tags only; the manifest job publishes the multi-arch ones.
+          ARCH="${{ matrix.platform.arch }}"
           {
             echo "tags<<EOF"
-            echo "${BASE}:${PREFIX}${DATE}"
-            echo "${BASE}:${PREFIX}git-${SHORT_SHA}"
-            [[ "${PUSH_LATEST}"      == "true" ]] && echo "${BASE}:${PREFIX}latest"
-            [[ "${PUSH_OC_VERSION}"  == "true" ]] && echo "${BASE}:${PREFIX}openclaw-${OC_VERSION}"
+            echo "${BASE}:${PREFIX}git-${SHORT_SHA}-${ARCH}"
+            [[ "${PUSH_LATEST}"      == "true" ]] && echo "${BASE}:${PREFIX}latest-${ARCH}"
             echo "EOF"
             echo "short_sha=${SHORT_SHA}"
-            echo "date_tag=${BASE}:${PREFIX}${DATE}"
-            echo "git_tag=${BASE}:${PREFIX}git-${SHORT_SHA}"
-            echo "latest_tag=${BASE}:${PREFIX}latest"
+            echo "git_tag=${BASE}:${PREFIX}git-${SHORT_SHA}-${ARCH}"
+            echo "latest_tag=${BASE}:${PREFIX}latest-${ARCH}"
             echo "push_latest=${PUSH_LATEST}"
             echo "date=${DATE}"
             echo "oc_version=${OC_VERSION}"
@@ -263,12 +276,10 @@ jobs:
 
           # Step summary
           {
-            echo "### Image tags"
+            echo "### Per-arch image tags (${ARCH})"
             echo '```'
-            echo "${BASE}:${PREFIX}${DATE}"
-            echo "${BASE}:${PREFIX}git-${SHORT_SHA}"
-            [[ "${PUSH_LATEST}"     == "true" ]] && echo "${BASE}:${PREFIX}latest"
-            [[ "${PUSH_OC_VERSION}" == "true" ]] && echo "${BASE}:${PREFIX}openclaw-${OC_VERSION}"
+            echo "${BASE}:${PREFIX}git-${SHORT_SHA}-${ARCH}"
+            [[ "${PUSH_LATEST}"     == "true" ]] && echo "${BASE}:${PREFIX}latest-${ARCH}"
             echo '```'
           } >> "${GITHUB_STEP_SUMMARY}"
 
@@ -290,7 +301,7 @@ jobs:
           image:          ${{ env.IMAGE_NAME }}
           tags:           ${{ steps.meta.outputs.tags }}
           containerfiles: ${{ matrix.variant.containerfile }}
-          platforms:      linux/amd64
+          platforms:      linux/${{ matrix.platform.arch }}
           build-args: |
             OPENCLAW_REF=${{ steps.meta.outputs.oc_ref }}
           # Stream all RUN command stdout/stderr to the Actions log.
@@ -312,7 +323,7 @@ jobs:
             io.openshift.tags=ai,agent,nodejs,ubi10
 
       # -----------------------------------------------------------------------
-      # Mark the per-build tags (:YYYY.MM.DD, :git-<sha>) to expire on Quay.
+      # Mark the per-arch build tag (:git-<sha>-<arch>) to expire on Quay.
       #
       # Quay sets a tag's expiry from the `quay.expires-after` LABEL of the
       # image pushed to it. A label is part of the image, so it can't go on the
@@ -321,35 +332,34 @@ jobs:
       # (it has broken for days before), :latest would vanish from Quay.
       #
       # Instead, commit a copy of the built image with only the label added
-      # and move the two per-build tags onto it. It's a config-only change: no
+      # and move the per-build tag onto it. It's a config-only change: no
       # rebuild, and the copy shares every layer with the unlabeled image (plus
-      # one empty layer from the commit), so Quay stores almost nothing extra. :latest and :openclaw-<version>
-      # stay on the unlabeled image and never expire.
+      # one empty layer from the commit), so Quay stores almost nothing extra.
+      # :latest-<arch> stays on the unlabeled image and never expires; the
+      # manifest job builds :git-<sha>/:YYYY.MM.DD from the labeled images
+      # (they expire with them) and :latest/:openclaw-<version> from the
+      # unlabeled ones (they don't).
       # -----------------------------------------------------------------------
       - name: Mark per-build tags to expire on Quay
         if: github.event_name != 'pull_request'
         env:
           TTL:         ${{ env.QUAY_TAG_TTL }}
-          DATE_TAG:    ${{ steps.meta.outputs.date_tag }}
           GIT_TAG:     ${{ steps.meta.outputs.git_tag }}
           LATEST_TAG:  ${{ steps.meta.outputs.latest_tag }}
           PUSH_LATEST: ${{ steps.meta.outputs.push_latest }}
         run: |
           set -euo pipefail
-          ctr=$(buildah from --pull=never "${DATE_TAG}")
+          ctr=$(buildah from --pull=never "${GIT_TAG}")
           buildah config --label "quay.expires-after=${TTL}" "${ctr}"
-          buildah commit --quiet --format docker "${ctr}" "${DATE_TAG}" >/dev/null
+          buildah commit --quiet --format docker "${ctr}" "${GIT_TAG}" >/dev/null
           buildah rm "${ctr}" >/dev/null
-          buildah tag "${DATE_TAG}" "${GIT_TAG}"
 
           # Fail the run rather than push a wrong expiry: the per-build tags
           # must carry the label, and :latest must not.
           label() { buildah inspect --type image \
             --format '{{ index .OCIv1.Config.Labels "quay.expires-after" }}' "$1"; }
-          for T in "${DATE_TAG}" "${GIT_TAG}"; do
-            [[ "$(label "$T")" == "${TTL}" ]] || { echo "::error::$T is missing quay.expires-after"; exit 1; }
-            echo "$T → expires after ${TTL}"
-          done
+          [[ "$(label "${GIT_TAG}")" == "${TTL}" ]] || { echo "::error::${GIT_TAG} is missing quay.expires-after"; exit 1; }
+          echo "${GIT_TAG} → expires after ${TTL}"
           if [[ "${PUSH_LATEST}" == "true" ]]; then
             L=$(label "${LATEST_TAG}")
             [[ -z "$L" || "$L" == "<no value>" ]] || { echo "::error::${LATEST_TAG} would expire"; exit 1; }
@@ -397,3 +407,83 @@ jobs:
           else
             echo "| Pushed | ⏭️ Skipped (PR) |" >> "${GITHUB_STEP_SUMMARY}"
           fi
+  # =========================================================================
+  # JOB 3 — Publish multi-arch tags
+  #
+  # Runs once per variant after BOTH architectures of every variant built and
+  # pushed (needs: build), so a broken arm64 build can never move :latest to a
+  # list that is missing an architecture — the previous :latest stays put.
+  # Lists reference the per-arch images by digest; nothing is pulled.
+  # =========================================================================
+  manifest:
+    name: "${{ matrix.variant.name }} — Publish multi-arch tags"
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    needs: [upstream, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        variant:
+          - name: ubi10
+            tag_prefix: ""
+          - name: hummingbird
+            tag_prefix: "hummingbird-"
+    steps:
+      - name: Log in to Quay.io
+        env:
+          QUAY_USERNAME: ${{ secrets.QUAY_USERNAME }}
+          QUAY_PASSWORD: ${{ secrets.QUAY_PASSWORD }}
+        run: echo "${QUAY_PASSWORD}" | podman login -u "${QUAY_USERNAME}" --password-stdin "${{ env.REGISTRY }}"
+
+      - name: Assemble and push manifest lists
+        env:
+          PREFIX:     ${{ matrix.variant.tag_prefix }}
+          OC_VERSION: ${{ needs.upstream.outputs.openclaw_version }}
+        run: |
+          set -euo pipefail
+          BASE="${{ env.IMAGE_REF }}"
+          SHORT_SHA="${GITHUB_SHA::8}"
+          DATE=$(date -u +%Y.%m.%d)
+
+          PUSH_LATEST=false
+          if [[ "${{ github.ref }}" == "refs/heads/main" ]] || \
+             [[ "${{ github.event_name }}" == "schedule" ]]; then
+            PUSH_LATEST=true
+          fi
+
+          # publish LIST_TAG SOURCE_TAG_PREFIX  → LIST_TAG = [SOURCE-amd64, SOURCE-arm64]
+          publish() {
+            local list="$1" src="$2"
+            podman manifest rm "localhost/${list}" >/dev/null 2>&1 || true
+            podman manifest create "localhost/${list}" >/dev/null
+            for arch in ${ARCHES}; do
+              podman manifest add "localhost/${list}" "docker://${BASE}:${src}-${arch}" >/dev/null
+            done
+            podman manifest push --all "localhost/${list}" "docker://${BASE}:${list}"
+            echo "pushed ${BASE}:${list}  ← ${src}-{$(echo ${ARCHES} | tr ' ' ',')}"
+            echo "- \`${BASE}:${list}\`" >> "${GITHUB_STEP_SUMMARY}"
+          }
+
+          echo "### Multi-arch tags (${{ matrix.variant.name }})" >> "${GITHUB_STEP_SUMMARY}"
+          # Per-build lists from the labeled per-arch images: they expire with them.
+          publish "${PREFIX}git-${SHORT_SHA}" "${PREFIX}git-${SHORT_SHA}"
+          publish "${PREFIX}${DATE}"          "${PREFIX}git-${SHORT_SHA}"
+          # Floating lists from the unlabeled per-arch images: they never expire.
+          if [[ "${PUSH_LATEST}" == "true" ]]; then
+            publish "${PREFIX}latest" "${PREFIX}latest"
+            if [[ -n "${OC_VERSION}" && "${OC_VERSION}" != "unknown" ]]; then
+              publish "${PREFIX}openclaw-${OC_VERSION}" "${PREFIX}latest"
+            fi
+          fi
+
+      - name: Verify architectures
+        if: github.ref == 'refs/heads/main' || github.event_name == 'schedule'
+        env:
+          PREFIX: ${{ matrix.variant.tag_prefix }}
+        run: |
+          set -euo pipefail
+          got=$(skopeo inspect --raw "docker://${{ env.IMAGE_REF }}:${PREFIX}latest" \
+                | jq -r '[.manifests[].platform.architecture] | sort | join(" ")')
+          want=$(echo ${ARCHES} | tr ' ' '\n' | sort | paste -sd' ')
+          echo "${PREFIX}latest → ${got}"
+          [[ "${got}" == "${want}" ]] || { echo "::error::${PREFIX}latest has [${got}], expected [${want}]"; exit 1; }
