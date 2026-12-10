@@ -20,6 +20,7 @@
 //   OPENCLAW_PUBLIC_URL       — Route HTTPS URL added to allowedOrigins
 //   OPENCLAW_DEFAULT_MODEL    — e.g. "anthropic/claude-sonnet-4-6"
 //   OPENCLAW_HTTP_CHAT_COMPLETIONS — 1 enables POST /v1/chat/completions (default off)
+//   OPENCLAW_TOOLS_PROFILE / _ALSO_ALLOW / _DENY — tool policy (default: unchanged)
 //   OPENCLAW_OPENAI_BASE_URL  — optional: OpenAI-compatible endpoint URL
 //   OPENCLAW_OPENAI_MODEL     — optional: model ID for the custom endpoint
 //   OPENCLAW_OPENAI_API_KEY   — optional: API key (defaults to "ignored")
@@ -224,6 +225,34 @@ cfg.gateway.http.endpoints = cfg.gateway.http.endpoints || {};
 cfg.gateway.http.endpoints.chatCompletions = {
   enabled: process.env.OPENCLAW_HTTP_CHAT_COMPLETIONS === "1",
 };
+
+// Tool policy (tools.profile / tools.alsoAllow / tools.deny), for agents that
+// should only use a few tools, such as a wall's Q&A agent that needs its MCP
+// data tools but not a shell. Unset leaves the config as it is; set
+// OPENCLAW_TOOLS_PROFILE=full to go back to everything.
+//   OPENCLAW_TOOLS_PROFILE     minimal | coding | messaging | full
+//   OPENCLAW_TOOLS_ALSO_ALLOW  comma list added to the profile (e.g. bundle-mcp)
+//   OPENCLAW_TOOLS_DENY        comma list removed (e.g. gateway)
+{
+  const list = (v) => (v || "").split(",").map((s) => s.trim()).filter(Boolean);
+  const profile = (process.env.OPENCLAW_TOOLS_PROFILE || "").trim();
+  if (profile) {
+    if (["minimal", "coding", "messaging", "full"].includes(profile)) {
+      cfg.tools = cfg.tools || {};
+      cfg.tools.profile = profile;
+      delete cfg.tools.allow; // can't be combined with alsoAllow
+      const alsoAllow = list(process.env.OPENCLAW_TOOLS_ALSO_ALLOW);
+      const deny = list(process.env.OPENCLAW_TOOLS_DENY);
+      if (alsoAllow.length) cfg.tools.alsoAllow = alsoAllow; else delete cfg.tools.alsoAllow;
+      if (deny.length) cfg.tools.deny = deny; else delete cfg.tools.deny;
+      log(`Tool policy: profile ${profile}` +
+        (alsoAllow.length ? `, also ${alsoAllow.join(", ")}` : "") +
+        (deny.length ? `, minus ${deny.join(", ")}` : ""));
+    } else {
+      console.warn(`[entrypoint] WARNING: OPENCLAW_TOOLS_PROFILE=${profile} is not minimal, coding, messaging or full; ignoring it`);
+    }
+  }
+}
 
 // Default model from ai_provider mapping
 const defaultModel = process.env.OPENCLAW_DEFAULT_MODEL || "";
