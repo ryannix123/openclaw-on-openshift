@@ -26,7 +26,7 @@
 //   OPENCLAW_CHANNEL_CONFIG_PATH — path to channels-config.json ConfigMap
 // =============================================================================
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { join } from "node:path";
 
@@ -50,6 +50,38 @@ log(`Workspace dir : ${WORKSPACE_DIR}`);
 
 mkdirSync(CONFIG_DIR,    { recursive: true });
 mkdirSync(WORKSPACE_DIR, { recursive: true });
+
+// Keep the state directory private. OpenClaw 2026.12.7+ refuses to start when
+// its state directory is readable or writable by group or others. On OpenShift
+// the volume's fsGroup makes everything group-writable again at every mount,
+// so tighten what this user owns on every start. The playbook mounts a
+// subdirectory this user owns; a volume root owned by root can't be changed.
+{
+  const uid = process.getuid();
+  let fixed = 0;
+  const walk = (p) => {
+    let st;
+    try { st = lstatSync(p); } catch { return; }
+    if (st.isSymbolicLink()) return;
+    if (st.uid === uid && (st.mode & 0o077) !== 0) {
+      try { chmodSync(p, st.mode & 0o7700); fixed++; } catch {}
+    }
+    if (st.isDirectory()) {
+      let names = [];
+      try { names = readdirSync(p); } catch {}
+      for (const name of names) walk(join(p, name));
+    }
+  };
+  walk(CONFIG_DIR);
+  if (fixed) log(`Made ${fixed} path(s) under ${CONFIG_DIR} private to this user.`);
+  const top = statSync(CONFIG_DIR);
+  if (top.uid !== uid && (top.mode & 0o022) !== 0 && (top.mode & 0o1000) === 0) {
+    console.error(`[entrypoint] WARNING: ${CONFIG_DIR} is writable by group or others and is owned by ` +
+      `UID ${top.uid}, not this user (${uid}), so it can't be made private. OpenClaw 2026.12.7+ ` +
+      `will refuse to start. On OpenShift, re-run openclaw-on-ocp.yml: it mounts a private ` +
+      `subdirectory of the volume here.`);
+  }
+}
 
 // ---------------------------------------------------------------------------
 // 2. First-run bootstrap

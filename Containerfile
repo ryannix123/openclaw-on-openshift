@@ -256,11 +256,16 @@ RUN dnf install -y tar xz git shadow-utils procps-ng && \
 #
 # GID 0 group ownership + g+rwX allows OpenShift's arbitrary assigned UID
 # to write to these directories without running as root.
+#
+# /opt/openclaw ($HOME) also gets the sticky bit. OpenClaw 2026.12.7+ refuses
+# to start when a directory above its state or temp directories is writable
+# by group or others, unless that directory has the sticky bit (like /tmp).
 # ---------------------------------------------------------------------------
 RUN mkdir -p /app /opt/openclaw/config /opt/openclaw/workspace && \
     chown -R 1001:0 /app /opt/openclaw && \
     chmod -R g=u /opt/openclaw && \
-    chmod g+rwX /opt/openclaw /opt/openclaw/config /opt/openclaw/workspace
+    chmod g+rwX /opt/openclaw /opt/openclaw/config /opt/openclaw/workspace && \
+    chmod +t /opt/openclaw
 
 # Single defensive COPY — ship everything the builder produced.
 # Dev/build junk (.git, tests, lint configs, lockfiles) was already stripped
