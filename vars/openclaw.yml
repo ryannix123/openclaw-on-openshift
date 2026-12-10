@@ -314,6 +314,22 @@ openclaw_mcp_servers: {}
 openclaw_http_chat_completions: false
 
 # ---------------------------------------------------------------------------
+# Tool policy
+# ---------------------------------------------------------------------------
+# Which tools the agent may call (OpenClaw's tools.profile, tools.alsoAllow
+# and tools.deny). Empty leaves OpenClaw's default: every tool, including a
+# shell, files and a browser. An agent that only answers questions from its
+# MCP servers, especially one other people can reach through an app, should
+# get just those. Smaller tool lists also mean smaller (cheaper) prompts:
+#   openclaw_tools_profile: minimal       # minimal | coding | messaging | full
+#   openclaw_tools_also_allow: [bundle-mcp]   # the servers in openclaw_mcp_servers
+#   openclaw_tools_deny: [gateway]        # drop gateway maintenance too
+# Set the profile to full to undo a narrower one on an existing install.
+openclaw_tools_profile: ""
+openclaw_tools_also_allow: []
+openclaw_tools_deny: []
+
+# ---------------------------------------------------------------------------
 # Automations — scheduled agent jobs (reports, alerts)
 # ---------------------------------------------------------------------------
 # OpenClaw's scheduler (`openclaw automations`) runs an isolated agent turn on

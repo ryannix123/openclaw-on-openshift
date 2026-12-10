@@ -765,6 +765,16 @@
             # Monitor's Ask overlay). Off unless openclaw_http_chat_completions.
             - name: OPENCLAW_HTTP_CHAT_COMPLETIONS
               value: "{{ '1' if openclaw_http_chat_completions | default(false) | bool else '' }}"
+            # Tool policy (tools.profile/alsoAllow/deny). Empty leaves OpenClaw's
+            # default, every tool. A Q&A agent behind a wall, for example, can
+            # use profile "minimal" plus "bundle-mcp" (its MCP servers) and
+            # skip the shell, files and browser.
+            - name: OPENCLAW_TOOLS_PROFILE
+              value: "{{ openclaw_tools_profile | default('') }}"
+            - name: OPENCLAW_TOOLS_ALSO_ALLOW
+              value: "{{ openclaw_tools_also_allow | default([]) | join(',') }}"
+            - name: OPENCLAW_TOOLS_DENY
+              value: "{{ openclaw_tools_deny | default([]) | join(',') }}"
             # Authentication mode — see "Log in with OpenShift" in README
             - name: OPENCLAW_AUTH_MODE
               value: "{{ 'trusted-proxy' if _sso else 'token' }}"
