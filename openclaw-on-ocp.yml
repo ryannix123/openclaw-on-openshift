@@ -776,8 +776,13 @@
               value: "{{ openclaw_trusted_proxies | default([]) | join(',') }}"
           resources: "{{ openclaw_resources }}"
           volumeMounts:
+            # A subdirectory the pod's user owns (made by the private-state
+            # init container), not the volume root, which root owns and
+            # fsGroup makes group-writable. OpenClaw 2026.12.7+ refuses a
+            # state directory that others can write.
             - name: config
               mountPath: /opt/openclaw/.openclaw
+              subPath: openclaw-private
             - name: workspace
               mountPath: /opt/openclaw/workspace
             - name: channel-config
@@ -911,6 +916,54 @@
                 securityContext:
                   hostUsers: false
                 initContainers:
+                  # OpenClaw 2026.12.7+ refuses a state directory that group or
+                  # others can write. The volume root is owned by root and
+                  # group-writable through fsGroup, and this user can't change
+                  # that, so the gateway mounts a subdirectory it owns instead.
+                  # This creates it and, once, moves state that earlier versions
+                  # wrote at the volume root into it. The entrypoint re-tightens
+                  # permissions on every start, because fsGroup loosens them at
+                  # every mount.
+                  - name: private-state
+                    image: "{{ _resolved_image }}"
+                    imagePullPolicy: Always
+                    command:
+                      - /bin/sh
+                      - -c
+                      - |
+                        VOL=/opt/openclaw/config-volume
+                        DIR="${VOL}/openclaw-private"
+                        umask 077
+                        if ! mkdir -p "${DIR}"; then
+                          echo "[private-state] ERROR: cannot create ${DIR}" >&2
+                          exit 1
+                        fi
+                        chmod 700 "${DIR}" 2>/dev/null || \
+                          echo "[private-state] WARNING: ${DIR} is owned by another user; OpenClaw may refuse it"
+                        moved=0
+                        for entry in "${VOL}"/* "${VOL}"/.[!.]* "${VOL}"/..?*; do
+                          [ -e "${entry}" ] || [ -L "${entry}" ] || continue
+                          name=$(basename "${entry}")
+                          case "${name}" in openclaw-private|lost+found) continue ;; esac
+                          if [ -e "${DIR}/${name}" ] || [ -L "${DIR}/${name}" ]; then
+                            echo "[private-state] ${name} exists in both places; keeping the copy in openclaw-private"
+                            continue
+                          fi
+                          if mv "${entry}" "${DIR}/${name}"; then
+                            moved=$((moved + 1))
+                          else
+                            echo "[private-state] WARNING: could not move ${name}"
+                          fi
+                        done
+                        [ "${moved}" -eq 0 ] || echo "[private-state] Moved ${moved} item(s) from the volume root into openclaw-private."
+                        echo "[private-state] Done."
+                    securityContext:
+                      allowPrivilegeEscalation: false
+                      capabilities:
+                        drop: [ALL]
+                    volumeMounts:
+                      - name: config
+                        mountPath: /opt/openclaw/config-volume
                   - name: skills-installer
                     image: "{{ _resolved_image }}"
                     imagePullPolicy: Always

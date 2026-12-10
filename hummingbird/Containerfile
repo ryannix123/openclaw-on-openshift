@@ -208,6 +208,9 @@ COPY --chown=1001:0 hummingbird/entrypoint.js /app/entrypoint.js
 # OpenShift runs as arbitrary UID in GID 0. Without g+rwX, OpenClaw's
 # runtime chmod calls fail with EPERM (files now owned by 1001:0 matching UBI convention).
 RUN ["chmod", "-R", "g+rwX", "/app", "/opt/openclaw"]
+# Sticky $HOME: OpenClaw 2026.12.7+ refuses a group-writable directory above
+# its state or temp directories unless it has the sticky bit (like /tmp).
+RUN ["chmod", "+t", "/opt/openclaw"]
 
 ENV OPENCLAW_CONFIG_DIR=/opt/openclaw/.openclaw \
     OPENCLAW_WORKSPACE_DIR=/opt/openclaw/workspace \

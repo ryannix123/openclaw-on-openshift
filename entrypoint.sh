@@ -38,6 +38,44 @@ echo "[entrypoint] Workspace dir: ${WORKSPACE_DIR}"
 mkdir -p "${CONFIG_DIR}" "${WORKSPACE_DIR}"
 
 # ---------------------------------------------------------------------------
+# Keep the state directory private
+# OpenClaw 2026.12.7+ refuses to start when its state directory is readable or
+# writable by group or others ("Client credential directory is unsafe"). On
+# OpenShift, the volume's fsGroup makes everything group-writable again at
+# every mount, so tighten what this user owns on every start. The playbook
+# mounts a subdirectory this user owns; a volume root owned by root can't be
+# changed from here, which the warning below explains.
+# ---------------------------------------------------------------------------
+OPENCLAW_PRIVATE_DIR="${CONFIG_DIR}" node <<'JSEOF'
+const fs = require("node:fs");
+const path = require("node:path");
+const root = process.env.OPENCLAW_PRIVATE_DIR;
+const uid = process.getuid();
+let fixed = 0;
+(function walk(p) {
+  let st;
+  try { st = fs.lstatSync(p); } catch { return; }
+  if (st.isSymbolicLink()) return;
+  if (st.uid === uid && (st.mode & 0o077) !== 0) {
+    try { fs.chmodSync(p, st.mode & 0o7700); fixed++; } catch {}
+  }
+  if (st.isDirectory()) {
+    let names = [];
+    try { names = fs.readdirSync(p); } catch {}
+    for (const name of names) walk(path.join(p, name));
+  }
+})(root);
+if (fixed) console.log(`[entrypoint] Made ${fixed} path(s) under ${root} private to this user.`);
+const top = fs.statSync(root);
+if (top.uid !== uid && (top.mode & 0o022) !== 0 && (top.mode & 0o1000) === 0) {
+  console.error(`[entrypoint] WARNING: ${root} is writable by group or others and is owned by ` +
+    `UID ${top.uid}, not this user (${uid}), so it can't be made private. OpenClaw 2026.12.7+ ` +
+    `will refuse to start. On OpenShift, re-run openclaw-on-ocp.yml: it mounts a private ` +
+    `subdirectory of the volume here.`);
+}
+JSEOF
+
+# ---------------------------------------------------------------------------
 # First-run bootstrap
 # Write .env only if it doesn't already exist (idempotent across restarts)
 # ---------------------------------------------------------------------------
