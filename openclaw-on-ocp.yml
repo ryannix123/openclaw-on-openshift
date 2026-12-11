@@ -913,6 +913,10 @@
                 app.kubernetes.io/name: openclaw
             strategy:
               type: Recreate
+            # Keep 3 old ReplicaSets, not the default 10. Some clusters cap
+            # ReplicaSets per project (the Developer Sandbox allows 30), and
+            # every restart or image update adds one.
+            revisionHistoryLimit: 3
             template:
               metadata:
                 labels:
