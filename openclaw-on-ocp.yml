@@ -775,6 +775,9 @@
               value: "{{ openclaw_tools_also_allow | default([]) | join(',') }}"
             - name: OPENCLAW_TOOLS_DENY
               value: "{{ openclaw_tools_deny | default([]) | join(',') }}"
+            # Skip OpenClaw's first-run identity ritual (see vars/openclaw.yml)
+            - name: OPENCLAW_SKIP_BOOTSTRAP
+              value: "{{ '1' if openclaw_skip_bootstrap | default(false) | bool else '' }}"
             # Authentication mode — see "Log in with OpenShift" in README
             - name: OPENCLAW_AUTH_MODE
               value: "{{ 'trusted-proxy' if _sso else 'token' }}"

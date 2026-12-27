@@ -330,6 +330,17 @@ openclaw_tools_also_allow: []
 openclaw_tools_deny: []
 
 # ---------------------------------------------------------------------------
+# First-run identity ritual
+# ---------------------------------------------------------------------------
+# On a brand-new workspace OpenClaw seeds BOOTSTRAP.md, and the agent's first
+# reply asks what you'd like to call it and settles a name and style. Fine
+# for a personal assistant; wrong for an agent behind an app (World Monitor's
+# Ask, say), whose users only want answers, and which starts over whenever
+# its workspace volume is new. true sets agents.defaults.skipBootstrap and
+# removes a BOOTSTRAP.md an earlier start already seeded.
+openclaw_skip_bootstrap: false
+
+# ---------------------------------------------------------------------------
 # Automations — scheduled agent jobs (reports, alerts)
 # ---------------------------------------------------------------------------
 # OpenClaw's scheduler (`openclaw automations`) runs an isolated agent turn on
