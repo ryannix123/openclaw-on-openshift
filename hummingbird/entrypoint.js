@@ -20,6 +20,7 @@
 //   OPENCLAW_PUBLIC_URL       — Route HTTPS URL added to allowedOrigins
 //   OPENCLAW_DEFAULT_MODEL    — e.g. "anthropic/claude-sonnet-4-6"
 //   OPENCLAW_HTTP_CHAT_COMPLETIONS — 1 enables POST /v1/chat/completions (default off)
+//   OPENCLAW_SKIP_BOOTSTRAP   — 1 skips the first-run "what should I call you?" ritual
 //   OPENCLAW_TOOLS_PROFILE / _ALSO_ALLOW / _DENY — tool policy (default: unchanged)
 //   OPENCLAW_OPENAI_BASE_URL  — optional: OpenAI-compatible endpoint URL
 //   OPENCLAW_OPENAI_MODEL     — optional: model ID for the custom endpoint
@@ -27,7 +28,7 @@
 //   OPENCLAW_CHANNEL_CONFIG_PATH — path to channels-config.json ConfigMap
 // =============================================================================
 
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { join } from "node:path";
 
@@ -266,6 +267,24 @@ if (defaultModel) {
   // older images) — no modelPolicy means any configured model is allowed.
   delete cfg.agents.defaults.models;
   log(`Default model set to: ${defaultModel}`);
+}
+
+// Skip OpenClaw's first-run identity ritual. A brand-new workspace gets a
+// BOOTSTRAP.md that has the agent ask what to call it before anything else,
+// which an app-facing agent (e.g. World Monitor's Ask) should never do.
+// agents.defaults.skipBootstrap stops OpenClaw seeding it; the startup step
+// below removes one an earlier run already seeded. Unset leaves it as is.
+if (process.env.OPENCLAW_SKIP_BOOTSTRAP === "1") {
+  cfg.agents          = cfg.agents          || {};
+  cfg.agents.defaults = cfg.agents.defaults || {};
+  cfg.agents.defaults.skipBootstrap = true;
+  log("First-run identity ritual (BOOTSTRAP.md) disabled");
+  // A workspace seeded before this was set still has its BOOTSTRAP.md.
+  const bootstrapFile = `${WORKSPACE_DIR}/BOOTSTRAP.md`;
+  if (existsSync(bootstrapFile)) {
+    rmSync(bootstrapFile, { force: true });
+    log(`Removed ${bootstrapFile} (first-run ritual skipped)`);
+  }
 }
 
 // ---------------------------------------------------------------------------

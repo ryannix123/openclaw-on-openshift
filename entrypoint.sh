@@ -19,6 +19,7 @@
 #   OPENCLAW_LOG_LEVEL       — debug | info | warn | error (default: info)
 #   OPENCLAW_HTTP_CHAT_COMPLETIONS — 1 enables POST /v1/chat/completions (default off)
 #   OPENCLAW_TOOLS_PROFILE / _ALSO_ALLOW / _DENY — tool policy (default: unchanged)
+#   OPENCLAW_SKIP_BOOTSTRAP — 1 skips the first-run "what should I call you?" ritual
 # =============================================================================
 
 set -euo pipefail
@@ -285,6 +286,18 @@ if (defaultModel) {
   console.log("[entrypoint] Default model set to: " + defaultModel);
 }
 
+// Skip OpenClaw's first-run identity ritual. A brand-new workspace gets a
+// BOOTSTRAP.md that has the agent ask what to call it before anything else,
+// which an app-facing agent (e.g. World Monitor's Ask) should never do.
+// agents.defaults.skipBootstrap stops OpenClaw seeding it; the startup step
+// below removes one an earlier run already seeded. Unset leaves it as is.
+if (process.env.OPENCLAW_SKIP_BOOTSTRAP === "1") {
+  cfg.agents          = cfg.agents          || {};
+  cfg.agents.defaults = cfg.agents.defaults || {};
+  cfg.agents.defaults.skipBootstrap = true;
+  console.log("[entrypoint] First-run identity ritual (BOOTSTRAP.md) disabled");
+}
+
 // ---------------------------------------------------------------------------
 // Internal LLM (OpenAI-compatible) override
 // When OPENCLAW_OPENAI_BASE_URL and OPENCLAW_OPENAI_MODEL are both set,
@@ -415,6 +428,13 @@ if [[ -n "${CHANNEL_CONFIG_PATH}" && -f "${CHANNEL_CONFIG_PATH}" ]]; then
     fi
 else
     echo "[entrypoint] No channel config path set — running gateway-only (no messaging channels)."
+fi
+
+# A workspace seeded before OPENCLAW_SKIP_BOOTSTRAP was set still has its
+# BOOTSTRAP.md; OpenClaw runs the ritual while that file exists.
+if [[ "${OPENCLAW_SKIP_BOOTSTRAP:-}" == "1" && -f "${WORKSPACE_DIR}/BOOTSTRAP.md" ]]; then
+    rm -f "${WORKSPACE_DIR}/BOOTSTRAP.md" \
+        && echo "[entrypoint] Removed ${WORKSPACE_DIR}/BOOTSTRAP.md (first-run ritual skipped)."
 fi
 
 # ---------------------------------------------------------------------------
