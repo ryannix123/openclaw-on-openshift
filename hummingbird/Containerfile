@@ -229,7 +229,13 @@ ENV OPENCLAW_CONFIG_DIR=/opt/openclaw/.openclaw \
 WORKDIR /app
 EXPOSE 18789
 
-USER ${CONTAINER_DEFAULT_USER}
+# Numeric non-root user, the same UID the files above are chowned to and the
+# UBI variant runs as. This was `USER ${CONTAINER_DEFAULT_USER}`, a variable
+# nothing defines, so it expanded to an empty USER and the image ran as root
+# outside OpenShift (the restricted SCC masked it by forcing a random UID).
+# Group 0 owns /app and /opt/openclaw and is group-writable, which is what
+# OpenShift's arbitrary UIDs and Podman's default gid 0 both rely on.
+USER 1001
 
 # Array form mandatory — no shell in distroless runtime
 # tini (static, copied from builder) as PID 1 to reap orphaned agent
