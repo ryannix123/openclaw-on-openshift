@@ -235,12 +235,20 @@ RUN dnf upgrade -y --nodocs && \
     dnf install -y --nodocs git procps-ng tar && \
     dnf clean all && rm -rf /var/cache/dnf
 COPY --from=node /usr/local/ /usr/local/
-# Refresh npm the way upstream's own image does: the npm bundled with Node
-# (and the tar, cross-spawn etc. bundled inside it) trails the npm release, so
-# operators who use npm in the pod get a current one.
+# Refresh npm the way upstream's own image does (same recipe): install
+# npm@latest, then update npm's own bundled dependencies to the newest
+# versions its ranges allow (tar, for one, trails its latest 7.x). The
+# published npm omits its dev tools, so devDependencies are hidden from that
+# script-free update and the original package.json is put back.
 RUN npm install --global npm@latest --no-audit --no-fund && \
+    npm_dir="$(npm root --global)/npm" && \
+    cp "$npm_dir/package.json" /tmp/npm-package.json && \
+    node -e 'const fs = require("node:fs"); const file = process.argv[1]; const pj = JSON.parse(fs.readFileSync(file, "utf8")); delete pj.devDependencies; fs.writeFileSync(file, JSON.stringify(pj, null, 2) + "\n");' "$npm_dir/package.json" && \
+    npm update --prefix "$npm_dir" --omit=dev --ignore-scripts --no-audit --no-fund && \
+    mv /tmp/npm-package.json "$npm_dir/package.json" && \
     npm cache clean --force && \
-    node --version && npm --version
+    node --version && npm --version && \
+    node -p '"npm bundled tar " + require(process.argv[1] + "/node_modules/tar/package.json").version' "$npm_dir"
 
 # ---------------------------------------------------------------------------
 # Directory layout
