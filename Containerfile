@@ -23,10 +23,29 @@
 # Red Hat's nodejs-24 build dynamically links the SYSTEM libsqlite3, and RHEL
 # 10 ships SQLite 3.46.1 (affected by the WAL-reset corruption bug) and — per
 # Red Hat policy — will never rebase it. OpenClaw's build guard hard-fails on
-# it. The official Node.js binary STATICALLY BUNDLES SQLite 3.53.4, which is
+# it. The official Node.js binary STATICALLY BUNDLES a current SQLite (3.53.x), which is
 # safe, so we use upstream Node on a UBI base. This keeps the RHEL 10 userland
 # (and the Red Hat supply-chain / CVE story) while satisfying the SQLite gate.
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Stage: node — the official Node.js binary, newest release of NODE_MAJOR,
+# signature- and checksum-verified by install-node.sh. Builder and runtime both
+# copy /usr/local from here, so they always run the same Node, and a Node
+# security release reaches the next nightly with no pin to bump. CI resolves
+# NODE_VERSION once per run so every variant and arch match; left empty (local
+# builds) it installs the newest release of the line.
+# ---------------------------------------------------------------------------
+FROM registry.access.redhat.com/ubi10/ubi:latest AS node
+ARG NODE_MAJOR=24
+ARG NODE_VERSION=
+USER root
+RUN dnf install -y --nodocs tar xz gnupg2 && dnf clean all && rm -rf /var/cache/dnf
+COPY install-node.sh /tmp/install-node.sh
+# Fail here, not at gateway start, if this Node's SQLite is one OpenClaw
+# refuses (same rule as upstream's isSqliteWalResetSafeVersion).
+RUN sh /tmp/install-node.sh "${NODE_MAJOR}" "${NODE_VERSION}" && \
+    node -e 'const {DatabaseSync}=require("node:sqlite"); const db=new DatabaseSync(":memory:"); const v=db.prepare("select sqlite_version() as v").get().v; db.close(); const [a,b,c]=v.split(".").map(Number); const ok=a>3||(a===3&&(b>51||(b===51&&c>=3)||(b===50&&c>=7)||(b===44&&c>=6))); console.log("node",process.version,"embeds sqlite",v,ok?"(WAL-reset safe)":"(UNSAFE)"); if(!ok) process.exit(1);'
+
 FROM registry.access.redhat.com/ubi10/ubi:latest AS builder
 
 LABEL stage="builder"
@@ -38,11 +57,12 @@ WORKDIR /build
 ENV CI=true
 
 # Install build toolchain (git for clone; gcc/make/python3 for native modules).
-# xz is needed to unpack the Node.js .tar.xz tarball.
 # procps-ng provides `ps`: OpenClaw 2.x (v2026.9+) uses `ps -s <pid> -L` to
 # prove a killed process group is only zombies. Without it, build:docker's
 # write-cli-startup-metadata step fails with EPROCESSGROUP_CLEANUP_FAILED.
-RUN dnf install -y \
+# Errata first: the base image only gets them when Red Hat rebuilds it.
+RUN dnf upgrade -y --nodocs && \
+    dnf install -y \
       git \
       procps-ng \
       python3 \
@@ -50,32 +70,13 @@ RUN dnf install -y \
       gcc \
       gcc-c++ \
       tar \
-      xz \
       findutils && \
     dnf clean all && \
     rm -rf /var/cache/dnf
 
-# Install the official Node.js 24 LTS binary from nodejs.org.
-# This build statically bundles SQLite 3.53.4 (WAL-reset-safe), unlike
-# Red Hat's nodejs-24 which links the unsafe system libsqlite3.
-# Pinned to a specific version for reproducible builds; bump deliberately.
-ARG NODE_VERSION=24.22.1
-RUN set -eux; \
-    arch="$(uname -m)"; \
-    case "$arch" in \
-      x86_64)  node_arch="x64" ;; \
-      aarch64) node_arch="arm64" ;; \
-      *) echo "Unsupported arch: $arch" >&2; exit 1 ;; \
-    esac; \
-    curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz" \
-      -o /tmp/node.tar.xz; \
-    tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 \
-      --exclude='*/CHANGELOG.md' --exclude='*/LICENSE' --exclude='*/README.md'; \
-    rm -f /tmp/node.tar.xz; \
-    node --version; \
-    npm --version; \
-    # Sanity-check that this Node's bundled SQLite is the safe one.
-    node -e "const {DatabaseSync}=require('node:sqlite'); const db=new DatabaseSync(':memory:'); const v=db.prepare('select sqlite_version() as v').get().v; console.log('bundled sqlite',v); db.close();"
+# Node.js from the node stage: the same verified binary the runtime gets.
+COPY --from=node /usr/local/ /usr/local/
+RUN node --version && npm --version
 
 # tini: static init/reaper (checksum-pinned). Used two ways:
 #   1. Build — `tini -s --` wraps pnpm build:docker as a subreaper so the
@@ -210,7 +211,7 @@ RUN rm -rf .git .github .gitignore .gitattributes \
 #
 # Same base strategy as the builder: ubi10/ubi + official Node.js 24.
 # OpenClaw uses SQLite at RUNTIME (sessions, transcripts, memory in 2.0), so
-# the runtime Node must also bundle WAL-reset-safe SQLite 3.53.4. Red Hat's
+# the runtime Node must also bundle a WAL-reset-safe SQLite. Red Hat's
 # nodejs-24 (unsafe system 3.46.1) would fail the same guard at gateway start.
 # ---------------------------------------------------------------------------
 FROM registry.access.redhat.com/ubi10/ubi:latest AS runtime
@@ -225,28 +226,29 @@ LABEL name="openclaw-openshift" \
 
 USER root
 
-# Runtime needs the official Node.js 24 (bundled safe SQLite) plus a few
-# runtime utilities. tar/xz to unpack Node; git because OpenClaw shells out to
-# it for some workspace operations; shadow-utils for user management;
-# procps-ng for `ps`, which OpenClaw 2.x's process-tree cleanup and
-# workspace-quiescence probes require (upstream's image ships procps too).
-ARG NODE_VERSION=24.22.1
-RUN dnf install -y tar xz git shadow-utils procps-ng && \
-    dnf clean all && rm -rf /var/cache/dnf && \
-    set -eux; \
-    arch="$(uname -m)"; \
-    case "$arch" in \
-      x86_64)  node_arch="x64" ;; \
-      aarch64) node_arch="arm64" ;; \
-      *) echo "Unsupported arch: $arch" >&2; exit 1 ;; \
-    esac; \
-    curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz" \
-      -o /tmp/node.tar.xz; \
-    tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 \
-      --exclude='*/CHANGELOG.md' --exclude='*/LICENSE' --exclude='*/README.md'; \
-    rm -f /tmp/node.tar.xz; \
-    node --version; \
-    node -e "const {DatabaseSync}=require('node:sqlite'); const db=new DatabaseSync(':memory:'); console.log('runtime sqlite',db.prepare('select sqlite_version() as v').get().v); db.close();"
+# Errata first, then the runtime utilities: git because OpenClaw shells out
+# to it for some workspace operations; procps-ng for `ps`, which OpenClaw 2.x's
+# process-tree cleanup and workspace-quiescence probes require (upstream's
+# image ships procps too); tar for archive handling. Node comes from the node
+# stage, so no xz or download tooling is needed here.
+RUN dnf upgrade -y --nodocs && \
+    dnf install -y --nodocs git procps-ng tar && \
+    dnf clean all && rm -rf /var/cache/dnf
+COPY --from=node /usr/local/ /usr/local/
+# Refresh npm the way upstream's own image does (same recipe): install
+# npm@latest, then update npm's own bundled dependencies to the newest
+# versions its ranges allow (tar, for one, trails its latest 7.x). The
+# published npm omits its dev tools, so devDependencies are hidden from that
+# script-free update and the original package.json is put back.
+RUN npm install --global npm@latest --no-audit --no-fund && \
+    npm_dir="$(npm root --global)/npm" && \
+    cp "$npm_dir/package.json" /tmp/npm-package.json && \
+    node -e 'const fs = require("node:fs"); const file = process.argv[1]; const pj = JSON.parse(fs.readFileSync(file, "utf8")); delete pj.devDependencies; fs.writeFileSync(file, JSON.stringify(pj, null, 2) + "\n");' "$npm_dir/package.json" && \
+    npm update --prefix "$npm_dir" --omit=dev --ignore-scripts --no-audit --no-fund && \
+    mv /tmp/npm-package.json "$npm_dir/package.json" && \
+    npm cache clean --force && \
+    node --version && npm --version && \
+    node -p '"npm bundled tar " + require(process.argv[1] + "/node_modules/tar/package.json").version' "$npm_dir"
 
 # ---------------------------------------------------------------------------
 # Directory layout

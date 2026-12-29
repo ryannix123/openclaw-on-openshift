@@ -55,6 +55,8 @@ on:
       - entrypoint.sh
       - hummingbird/entrypoint.js
       - hummingbird/Containerfile
+      - install-node.sh
+      - ci/**
       - .github/workflows/build.yml
   pull_request:
     branches: [main]
@@ -63,6 +65,8 @@ on:
       - entrypoint.sh
       - hummingbird/entrypoint.js
       - hummingbird/Containerfile
+      - install-node.sh
+      - ci/**
       - .github/workflows/build.yml
   schedule:
     - cron: "0 2 * * *"   # 02:00 UTC nightly
@@ -94,6 +98,15 @@ env:
   # collection, so a mistake is recoverable.
   QUAY_TAG_TTL: 30d
   ARCHES: "amd64 arm64"
+  # Node.js release line. Each run installs the newest release of it
+  # (install-node.sh, signature-verified), so Node security releases land in
+  # the next nightly without a version bump here.
+  NODE_MAJOR: "24"
+  # Scanner versions, pinned so the installer and binary are a known release
+  # rather than whatever is on the default branch when a job runs. Bump them
+  # deliberately. The vulnerability database is still fetched fresh each run.
+  SYFT_VERSION: v1.58.0
+  GRYPE_VERSION: v0.124.0
 
 # ---------------------------------------------------------------------------
 # Prevent redundant runs: if a new push arrives while a run is in progress
@@ -121,6 +134,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       openclaw_version: ${{ steps.openclaw.outputs.version }}
+      node_version: ${{ steps.node.outputs.version }}
 
     steps:
       # The build clones this tag. It must be a real release: on 2026-12-27 a
@@ -158,6 +172,19 @@ jobs:
           fi
           echo "version=${VERSION}" | tee -a "${GITHUB_OUTPUT}"
 
+      # One Node version for the whole run, so both variants and both arches
+      # build with the same binary. install-node.sh verifies the signature of
+      # the same SHASUMS256.txt inside the build; this only reads the name.
+      - name: Resolve the newest Node.js ${{ env.NODE_MAJOR }} release
+        id: node
+        run: |
+          set -euo pipefail
+          V=$(curl -fsSL --retry 4 --retry-delay 5 "https://nodejs.org/dist/latest-v${NODE_MAJOR}.x/SHASUMS256.txt" \
+            | grep -oE "node-v${NODE_MAJOR}\.[0-9]+\.[0-9]+-linux-x64\.tar\.xz" | head -1 \
+            | sed -E 's/^node-v([0-9.]+)-linux-x64\.tar\.xz$/\1/')
+          [[ "$V" =~ ^${NODE_MAJOR}\.[0-9]+\.[0-9]+$ ]] || { echo "::error::could not resolve the newest Node.js ${NODE_MAJOR} release (got '${V}')"; exit 1; }
+          echo "version=${V}" | tee -a "${GITHUB_OUTPUT}"
+
       - name: Read version label from current Quay image
         id: quay
         run: |
@@ -183,6 +210,7 @@ jobs:
           # Informational only — every trigger builds. This exists so the run
           # log answers "did upstream move, or is this a CVE refresh?" without
           # anyone having to diff labels by hand.
+          echo "Node.js: ${{ steps.node.outputs.version }}"
           if [[ "${UPSTREAM}" != "${CURRENT}" ]]; then
             echo "OpenClaw version changed: ${CURRENT} → ${UPSTREAM}"
           else
@@ -331,6 +359,8 @@ jobs:
           platforms:      linux/${{ matrix.platform.arch }}
           build-args: |
             OPENCLAW_REF=${{ steps.meta.outputs.oc_ref }}
+            NODE_MAJOR=${{ env.NODE_MAJOR }}
+            NODE_VERSION=${{ needs.upstream.outputs.node_version }}
           # Stream all RUN command stdout/stderr to the Actions log.
           # Without this, buildah only prints the failing step number and exit
           # code — the actual error (e.g. pnpm ERR_PNPM_OUTDATED_LOCKFILE)
@@ -344,10 +374,111 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ steps.meta.outputs.oc_version }}
             org.opencontainers.image.created=${{ steps.meta.outputs.date }}
+            io.github.ryannix123.nodejs-version=${{ needs.upstream.outputs.node_version }}
             org.opencontainers.image.licenses=MIT
             maintainer=Ryan Nix <ryan.nix@gmail.com>
             io.openshift.expose-services=18789:http
             io.openshift.tags=ai,agent,nodejs,ubi10
+
+      # -----------------------------------------------------------------------
+      # Smoke test, both variants and arches, before anything is tagged or
+      # pushed: OpenClaw accepts this Node's SQLite (its own rule, from the
+      # image), the gateway starts and answers /healthz, and the image does
+      # not run as root.
+      # -----------------------------------------------------------------------
+      - name: Smoke test
+        env:
+          IMAGE: ${{ steps.meta.outputs.git_tag }}
+        run: |
+          set -euo pipefail
+          podman run --rm --entrypoint node "${IMAGE}" --input-type=module -e '
+            import { DatabaseSync } from "node:sqlite";
+            import { existsSync } from "node:fs";
+            const db = new DatabaseSync(":memory:");
+            const v = db.prepare("select sqlite_version() as v").get().v;
+            db.close();
+            console.log(`node ${process.version}, sqlite ${v}, shared system sqlite: ${process.config.variables.node_shared_sqlite}`);
+            const rule = "/app/node-sqlite-capabilities.mjs";
+            if (!existsSync(rule)) {
+              console.log("::warning::" + rule + " not found; skipped OpenClaw'"'"'s SQLite rule");
+            } else {
+              const { isSqliteWalResetSafeVersion } = await import(rule);
+              if (!isSqliteWalResetSafeVersion(v)) { console.error(`::error::OpenClaw refuses SQLite ${v} (WAL-reset bug)`); process.exit(1); }
+              console.log("OpenClaw accepts this SQLite");
+            }'
+
+          podman run -d --name oc-smoke -p 127.0.0.1:18789:18789 \
+            -e OPENCLAW_GATEWAY_TOKEN="ci-smoke-$(openssl rand -hex 12)" \
+            -e OPENCLAW_SKIP_BOOTSTRAP=1 \
+            "${IMAGE}" >/dev/null
+          for i in $(seq 1 90); do
+            if curl -fsS -o /dev/null http://127.0.0.1:18789/healthz; then
+              echo "gateway answered /healthz after ~$((i * 2))s"; break
+            fi
+            if [[ "$(podman inspect -f '{{.State.Running}}' oc-smoke 2>/dev/null)" != "true" ]]; then
+              echo "::error::the container exited during startup"; podman logs oc-smoke 2>&1 | tail -80; exit 1
+            fi
+            if [[ "$i" == 90 ]]; then
+              echo "::error::no answer on /healthz after 180s"; podman logs oc-smoke 2>&1 | tail -80; exit 1
+            fi
+            sleep 2
+          done
+          podman logs oc-smoke 2>&1 | tail -15
+
+          user="$(podman inspect "${IMAGE}" --format '{{.Config.User}}')"
+          echo "image user: '${user}'"
+          if [[ -z "${user}" || "${user}" == "0" || "${user}" == "root" || "${user}" == 0:* || "${user}" == root:* ]]; then
+            echo "::error::the image runs as root"; exit 1
+          fi
+          podman rm -f oc-smoke >/dev/null 2>&1 || echo "::warning::oc-smoke cleanup failed; assertions already passed"
+
+      # -----------------------------------------------------------------------
+      # SBOM (SPDX, CycloneDX, table) and vulnerability scan. Report only: no
+      # severity gate, because the base carries CVEs Red Hat has not shipped
+      # fixes for. Counts go to the run summary; High/Critical findings that
+      # have a fix become an issue (the security job below).
+      # -----------------------------------------------------------------------
+      - name: SBOM and scan
+        env:
+          IMAGE: ${{ steps.meta.outputs.git_tag }}
+          TAG:   ${{ matrix.variant.name }}-${{ matrix.platform.arch }}
+        run: |
+          set -euo pipefail
+          for tool in syft grype; do
+            v="$([[ $tool == syft ]] && echo "${SYFT_VERSION}" || echo "${GRYPE_VERSION}")"
+            for attempt in 1 2 3; do
+              curl -sSfL --retry 3 "https://raw.githubusercontent.com/anchore/${tool}/${v}/install.sh" \
+                | sh -s -- -b "${HOME}/.local/bin" "${v}" && break
+              [[ "$attempt" == 3 ]] && { echo "::error::${tool} install failed 3 times"; exit 1; }
+              echo "${tool} install failed (attempt ${attempt}), retrying in 30s"; sleep 30
+            done
+          done
+          export PATH="${HOME}/.local/bin:${PATH}"
+          podman save --format oci-archive -o "image-${TAG}.tar" "${IMAGE}"
+          syft "oci-archive:image-${TAG}.tar" \
+            -o "spdx-json=sbom-${TAG}.spdx.json" \
+            -o "cyclonedx-json=sbom-${TAG}.cdx.json" \
+            -o "table=sbom-${TAG}.txt"
+          grype "oci-archive:image-${TAG}.tar" -o table -o "json=scan-${TAG}.json"
+          rm -f "image-${TAG}.tar"
+
+      - name: Scan summary
+        if: always()
+        env:
+          TAG: ${{ matrix.variant.name }}-${{ matrix.platform.arch }}
+        run: |
+          [[ -f "scan-${TAG}.json" ]] || exit 0
+          python3 ci/scan-summary.py "scan-${TAG}.json" "${TAG}" >> "${GITHUB_STEP_SUMMARY}"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: security-${{ matrix.variant.name }}-${{ matrix.platform.arch }}
+          path: |
+            sbom-${{ matrix.variant.name }}-${{ matrix.platform.arch }}.*
+            scan-${{ matrix.variant.name }}-${{ matrix.platform.arch }}.json
+          if-no-files-found: ignore
+          retention-days: 90
 
       # -----------------------------------------------------------------------
       # Mark the per-arch build tag (:git-<sha>-<arch>) to expire on Quay.
@@ -395,8 +526,8 @@ jobs:
 
       # -----------------------------------------------------------------------
       # Push — only on non-PR runs (main branch pushes and scheduled builds).
-      # Quay.io performs automated security scanning on every push; no
-      # additional scanning step is required here.
+      # Quay's Clair also scans every push; the SBOM and scan above are what
+      # feed the run summary and the security-fixable issue.
       # -----------------------------------------------------------------------
       - name: Push to Quay.io
         id: push
@@ -423,6 +554,7 @@ jobs:
           echo "| Trigger | ${EVENT} |" >> "${GITHUB_STEP_SUMMARY}"
           echo "| OpenClaw version | ${{ steps.meta.outputs.oc_version }} |" >> "${GITHUB_STEP_SUMMARY}"
           echo "| OpenClaw ref built | \`${{ steps.meta.outputs.oc_ref }}\` |" >> "${GITHUB_STEP_SUMMARY}"
+          echo "| Node.js | ${{ needs.upstream.outputs.node_version }} |" >> "${GITHUB_STEP_SUMMARY}"
           echo "| Git SHA | \`${{ steps.meta.outputs.short_sha }}\` |" >> "${GITHUB_STEP_SUMMARY}"
           echo "| Build date | ${{ steps.meta.outputs.date }} |" >> "${GITHUB_STEP_SUMMARY}"
 
@@ -514,3 +646,74 @@ jobs:
           want=$(echo ${ARCHES} | tr ' ' '\n' | sort | paste -sd' ')
           echo "${PREFIX}latest → ${got}"
           [[ "${got}" == "${want}" ]] || { echo "::error::${PREFIX}latest has [${got}], expected [${want}]"; exit 1; }
+
+  # =========================================================================
+  # JOB 4 — Fixable vulnerabilities in what was just published
+  #
+  # One issue labelled security-fixable: opened when any published image has a
+  # High/Critical finding with a fix available, updated with a comment (so you
+  # are notified) when that list changes, closed when it is empty. Findings
+  # without a fix stay in each run's summary only.
+  # =========================================================================
+  security:
+    name: Fixable vulnerabilities issue
+    needs: [build, manifest]
+    if: always() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.manifest.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      OWNER: ${{ github.repository_owner }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      SEC_LABEL: security-fixable
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: ci
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: security-*
+          path: scans
+
+      - name: Open, update or close the fixable-vulnerabilities issue
+        run: |
+          set -euo pipefail
+          python3 ci/test_fixable_findings.py
+          mapfile -t files < <(find scans -name 'scan-*.json' | sort)
+          if [[ "${#files[@]}" -eq 0 ]]; then
+            echo "No scan reports downloaded; leaving the issue alone."
+            exit 0
+          fi
+          out="$(python3 ci/fixable-findings.py fixable.md "${files[@]}")"
+          count="$(sed -n 's/^count=//p' <<<"$out")"
+          fp="$(sed -n 's/^fingerprint=//p' <<<"$out")"
+          { echo "### Fixable High/Critical: ${count}"; cat fixable.md; } >> "$GITHUB_STEP_SUMMARY"
+
+          open_issue="$(gh issue list --repo "$REPO" --label "$SEC_LABEL" --state open --json number --jq '.[0].number // empty')"
+          if [[ "$count" -gt 0 ]]; then
+            { echo "<!-- fingerprint:${fp} -->"; echo "Found in ${RUN_URL}."; echo; cat fixable.md; } > body.md
+            if [[ -z "$open_issue" ]]; then
+              gh label create "$SEC_LABEL" --repo "$REPO" --color D93F0B \
+                --description "Published image has a High/Critical vulnerability with a fix available" 2>/dev/null || true
+              gh issue create --repo "$REPO" --label "$SEC_LABEL" --assignee "$OWNER" \
+                --title "Fixable High/Critical vulnerabilities in published images" --body-file body.md
+            else
+              old="$(gh issue view "$open_issue" --repo "$REPO" --json body --jq .body | grep -oE 'fingerprint:[0-9a-f]+' | head -1 || true)"
+              if [[ "$old" == "fingerprint:${fp}" ]]; then
+                echo "#${open_issue} already lists these findings."
+              else
+                gh issue edit "$open_issue" --repo "$REPO" --body-file body.md
+                gh issue comment "$open_issue" --repo "$REPO" \
+                  --body "The list of fixable findings changed in ${RUN_URL}. The description now shows the current list."
+              fi
+            fi
+          elif [[ -n "$open_issue" ]]; then
+            gh issue close "$open_issue" --repo "$REPO" \
+              --comment "No fixable High or Critical findings remain in the images published by ${RUN_URL}. Closing."
+          else
+            echo "No fixable High or Critical findings."
+          fi

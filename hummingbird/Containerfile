@@ -41,9 +41,28 @@ RUN dnf install -y git-core && \
 # Base: ubi10/ubi + OFFICIAL Node.js 24 from nodejs.org (NOT ubi10/nodejs-24).
 # OpenClaw 2.0 (v2026.8.x) requires WAL-reset-safe SQLite >=3.50.7. Red Hat's
 # nodejs-24 links the system libsqlite3 (RHEL 10 ships 3.46.1, unsafe, never
-# rebased). The official Node binary statically bundles SQLite 3.53.4 (safe),
+# rebased). The official Node binary statically bundles a current SQLite (safe),
 # so the build guard passes. This stage is discarded after the final COPY.
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Stage: node — the official Node.js binary, newest release of NODE_MAJOR,
+# signature- and checksum-verified by install-node.sh. Builder and runtime both
+# copy /usr/local from here, so they always run the same Node, and a Node
+# security release reaches the next nightly with no pin to bump. CI resolves
+# NODE_VERSION once per run so every variant and arch match; left empty (local
+# builds) it installs the newest release of the line.
+# ---------------------------------------------------------------------------
+FROM registry.access.redhat.com/ubi10/ubi:latest AS node
+ARG NODE_MAJOR=24
+ARG NODE_VERSION=
+USER root
+RUN dnf install -y --nodocs tar xz gnupg2 && dnf clean all && rm -rf /var/cache/dnf
+COPY install-node.sh /tmp/install-node.sh
+# Fail here, not at gateway start, if this Node's SQLite is one OpenClaw
+# refuses (same rule as upstream's isSqliteWalResetSafeVersion).
+RUN sh /tmp/install-node.sh "${NODE_MAJOR}" "${NODE_VERSION}" && \
+    node -e 'const {DatabaseSync}=require("node:sqlite"); const db=new DatabaseSync(":memory:"); const v=db.prepare("select sqlite_version() as v").get().v; db.close(); const [a,b,c]=v.split(".").map(Number); const ok=a>3||(a===3&&(b>51||(b===51&&c>=3)||(b===50&&c>=7)||(b===44&&c>=6))); console.log("node",process.version,"embeds sqlite",v,ok?"(WAL-reset safe)":"(UNSAFE)"); if(!ok) process.exit(1);'
+
 FROM registry.access.redhat.com/ubi10/ubi:latest AS builder
 
 USER 0
@@ -52,28 +71,16 @@ WORKDIR /build
 # CI=true prevents pnpm from requiring a TTY for interactive confirmations
 ENV CI=true
 
-# Build toolchain + tar/xz to unpack the official Node tarball.
+# Build toolchain (Node itself comes from the node stage).
 # procps-ng: OpenClaw 2.x build uses `ps` to verify process-group cleanup
 # (missing ps => EPROCESSGROUP_CLEANUP_FAILED in write-cli-startup-metadata).
-RUN dnf install -y git python3 make gcc gcc-c++ tar xz findutils procps-ng && \
+RUN dnf upgrade -y --nodocs && \
+    dnf install -y git python3 make gcc gcc-c++ tar findutils procps-ng && \
     dnf clean all && rm -rf /var/cache/dnf
 
-# Official Node.js 24 (bundled safe SQLite 3.53.4).
-ARG NODE_VERSION=24.22.1
-RUN set -eux; \
-    arch="$(uname -m)"; \
-    case "$arch" in \
-      x86_64)  node_arch="x64" ;; \
-      aarch64) node_arch="arm64" ;; \
-      *) echo "Unsupported arch: $arch" >&2; exit 1 ;; \
-    esac; \
-    curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz" \
-      -o /tmp/node.tar.xz; \
-    tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 \
-      --exclude='*/CHANGELOG.md' --exclude='*/LICENSE' --exclude='*/README.md'; \
-    rm -f /tmp/node.tar.xz; \
-    node --version; \
-    node -e "const {DatabaseSync}=require('node:sqlite'); const db=new DatabaseSync(':memory:'); console.log('builder sqlite',db.prepare('select sqlite_version() as v').get().v); db.close();"
+# Node.js from the node stage (signature-verified, newest of NODE_MAJOR).
+COPY --from=node /usr/local/ /usr/local/
+RUN node --version && npm --version
 
 # tini: static init/reaper (checksum-pinned). Used two ways:
 #   1. Build — `tini -s --` wraps pnpm build:docker as a subreaper so the
@@ -222,7 +229,13 @@ ENV OPENCLAW_CONFIG_DIR=/opt/openclaw/.openclaw \
 WORKDIR /app
 EXPOSE 18789
 
-USER ${CONTAINER_DEFAULT_USER}
+# Numeric non-root user, the same UID the files above are chowned to and the
+# UBI variant runs as. This was `USER ${CONTAINER_DEFAULT_USER}`, a variable
+# nothing defines, so it expanded to an empty USER and the image ran as root
+# outside OpenShift (the restricted SCC masked it by forcing a random UID).
+# Group 0 owns /app and /opt/openclaw and is group-writable, which is what
+# OpenShift's arbitrary UIDs and Podman's default gid 0 both rely on.
+USER 1001
 
 # Array form mandatory — no shell in distroless runtime
 # tini (static, copied from builder) as PID 1 to reap orphaned agent
